@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.pool import NullPool
 from backend.config import get_api_settings
 from backend.db.models import Base
 
@@ -78,8 +79,13 @@ def init_api_db() -> None:
     global _engine, _SessionLocal
     settings = get_api_settings()
     url = _normalize_database_url(settings.api_database_url)
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    _engine = create_engine(url, connect_args=connect_args)
+    is_sqlite = url.startswith("sqlite")
+    connect_args = {"check_same_thread": False} if is_sqlite else {}
+    # NullPool: on Vercel's serverless runtime, pooled connections held across
+    # frozen/concurrent containers go stale and get reset by Render mid-handshake.
+    # Opening a fresh connection per request avoids that entirely.
+    engine_kwargs = {} if is_sqlite else {"poolclass": NullPool}
+    _engine = create_engine(url, connect_args=connect_args, **engine_kwargs)
     _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
     Base.metadata.create_all(bind=_engine)
     _ensure_email_verified_column(_engine)
