@@ -700,3 +700,217 @@ def test_sync_service_scopes_feature_match_to_matched_planning(mocker, mock_sett
             "to-do was scoped to the wrong Planning's Feature — "
             f"expected {feature_payment_gateway.id}, got {parent_id}"
         )
+
+
+def test_sync_service_dry_run_resolves_unmatched_todo_to_default_feature(
+    mocker, mock_settings, db_session
+):
+    """
+    When neither the AI's predicted feature nor commit-content matching finds
+    any related existing Feature, planning must still resolve a real parent —
+    idempotently finding/creating the default ("General Development") catch-all
+    Feature — instead of leaving the to-do unmatched. This must happen during
+    planning itself (even in a dry run), not only once the user clicks "Write
+    to Redmine", and only one ensure_feature call should be made per project
+    no matter how many commits fall back to it.
+    """
+    feature_unrelated = RedmineFeature(
+        id=700,
+        subject="Warehouse Barcode Scanning",
+        description="Inventory pallet tracking hardware integration",
+        project_id=101,
+    )
+    project = RedmineProject(id=101, name="Ezytix Tech", identifier="ezytix-tech", description="")
+
+    commit_a = Commit(
+        hash="otp111",
+        message="feat(user): add email change via OTP verification",
+        author="Test Author",
+        repository="digiflux-ezytix/be-api",
+        committed_date=datetime(2026, 7, 6, 12, 0, 0),
+        changed_files=["src/user/otp.py"],
+        additions=30,
+        deletions=1,
+    )
+    commit_b = Commit(
+        hash="otp222",
+        message="feat(user): add phone number change via WhatsApp OTP verification",
+        author="Test Author",
+        repository="digiflux-ezytix/be-api",
+        committed_date=datetime(2026, 7, 6, 13, 0, 0),
+        changed_files=["src/user/otp_phone.py"],
+        additions=25,
+        deletions=1,
+    )
+
+    mock_gh = mocker.Mock()
+    mock_gh.list_repos.return_value = [
+        DiscoveredRepo(full_name="digiflux-ezytix/be-api", name="be-api", provider="github")
+    ]
+    mock_gh.fetch_commits.return_value = [commit_a, commit_b]
+
+    mock_gl = mocker.Mock()
+    mock_gl.list_repos.return_value = []
+    mock_gl.fetch_commits.return_value = []
+
+    default_feature_created = RedmineFeature(
+        id=9999,
+        subject="General Development",
+        description="Generic catch-all",
+        project_id=101,
+    )
+
+    mock_rm = mocker.Mock()
+    mock_rm.get_projects.return_value = [project]
+    mock_rm.get_project.return_value = project
+    mock_rm.get_plannings.return_value = []
+    mock_rm.get_features.return_value = [feature_unrelated]
+    mock_rm.find_feature_by_subject.return_value = None
+    mock_rm.ensure_feature.side_effect = (
+        lambda project_id, subject, planning_id=None: default_feature_created
+    )
+    mock_rm.assert_feature_parent = mocker.Mock(
+        side_effect=lambda issue_id: (
+            default_feature_created if issue_id == default_feature_created.id else None
+        )
+    )
+    mock_rm.ensure_todo_under_feature = mocker.Mock(return_value=None)
+    mock_rm.ensure_todo_assignment = mocker.Mock(return_value=None)
+
+    mock_resolver = mocker.Mock()
+    mock_resolver.mappings = {"digiflux-ezytix/be-api": "Ezytix Tech"}
+    mock_resolver.providers = {"digiflux-ezytix/be-api": "github"}
+    mock_resolver.resolve_project.return_value = "Ezytix Tech"
+    mock_resolver.resolve_provider.return_value = "github"
+
+    ai_response = """{
+        "selected_features": [
+            {
+                "feature_name": "General Development",
+                "confidence": 20,
+                "commits": ["otp111", "otp222"],
+                "reason": "No specific feature looked related"
+            }
+        ]
+    }"""
+    classifier = FeatureClassifierService(
+        ai_provider=MockAIProvider(ai_response),
+        confidence_threshold=80,
+        default_feature="General Development",
+    )
+
+    @contextmanager
+    def mock_db_session():
+        yield db_session
+
+    mocker.patch("app.services.sync.db_session", mock_db_session)
+    mocker.patch("app.services.reporting.ReportingService.export_reports")
+
+    sync_service = SyncService(
+        settings=mock_settings,
+        github_client=mock_gh,
+        gitlab_client=mock_gl,
+        redmine_client=mock_rm,
+        mapping_resolver=mock_resolver,
+        classifier_service=classifier,
+    )
+
+    result = sync_service.sync_date("2026-07-06", dry_run=True)
+
+    assert result.planned_todos, "expected planned to-dos in the preview"
+    assert all(t.parent_issue_id == default_feature_created.id for t in result.planned_todos), (
+        "every to-do must resolve to a real parent feature during planning, even in dry-run"
+    )
+    mock_rm.ensure_feature.assert_called_once()
+
+
+def test_sync_service_default_feature_failure_leaves_parent_unresolved(
+    mocker, mock_settings, db_session
+):
+    """
+    If ensure_feature can't create/find the default catch-all (e.g. the
+    Redmine API key lacks create rights), planning must degrade to the old
+    'no parent' state rather than raising — the write-time missing-parent
+    confirmation flow is still the safety net for this genuine failure case.
+    """
+    feature_unrelated = RedmineFeature(
+        id=700,
+        subject="Warehouse Barcode Scanning",
+        description="Inventory pallet tracking hardware integration",
+        project_id=101,
+    )
+    project = RedmineProject(id=101, name="Ezytix Tech", identifier="ezytix-tech", description="")
+
+    commit_a = Commit(
+        hash="otp111",
+        message="feat(user): add email change via OTP verification",
+        author="Test Author",
+        repository="digiflux-ezytix/be-api",
+        committed_date=datetime(2026, 7, 6, 12, 0, 0),
+        changed_files=["src/user/otp.py"],
+        additions=30,
+        deletions=1,
+    )
+
+    mock_gh = mocker.Mock()
+    mock_gh.list_repos.return_value = [
+        DiscoveredRepo(full_name="digiflux-ezytix/be-api", name="be-api", provider="github")
+    ]
+    mock_gh.fetch_commits.return_value = [commit_a]
+
+    mock_gl = mocker.Mock()
+    mock_gl.list_repos.return_value = []
+    mock_gl.fetch_commits.return_value = []
+
+    mock_rm = mocker.Mock()
+    mock_rm.get_projects.return_value = [project]
+    mock_rm.get_project.return_value = project
+    mock_rm.get_plannings.return_value = []
+    mock_rm.get_features.return_value = [feature_unrelated]
+    mock_rm.find_feature_by_subject.return_value = None
+    mock_rm.ensure_feature.side_effect = RuntimeError("403 Forbidden: no create rights")
+
+    mock_resolver = mocker.Mock()
+    mock_resolver.mappings = {"digiflux-ezytix/be-api": "Ezytix Tech"}
+    mock_resolver.providers = {"digiflux-ezytix/be-api": "github"}
+    mock_resolver.resolve_project.return_value = "Ezytix Tech"
+    mock_resolver.resolve_provider.return_value = "github"
+
+    ai_response = """{
+        "selected_features": [
+            {
+                "feature_name": "General Development",
+                "confidence": 20,
+                "commits": ["otp111"],
+                "reason": "No specific feature looked related"
+            }
+        ]
+    }"""
+    classifier = FeatureClassifierService(
+        ai_provider=MockAIProvider(ai_response),
+        confidence_threshold=80,
+        default_feature="General Development",
+    )
+
+    @contextmanager
+    def mock_db_session():
+        yield db_session
+
+    mocker.patch("app.services.sync.db_session", mock_db_session)
+    mocker.patch("app.services.reporting.ReportingService.export_reports")
+
+    sync_service = SyncService(
+        settings=mock_settings,
+        github_client=mock_gh,
+        gitlab_client=mock_gl,
+        redmine_client=mock_rm,
+        mapping_resolver=mock_resolver,
+        classifier_service=classifier,
+    )
+
+    result = sync_service.sync_date("2026-07-06", dry_run=True)
+
+    assert result.planned_todos, "expected planned to-dos in the preview"
+    assert all(t.parent_issue_id is None for t in result.planned_todos), (
+        "a genuine ensure_feature failure must surface as an unresolved parent, not a crash"
+    )

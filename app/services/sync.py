@@ -331,6 +331,35 @@ class SyncService:
                     plannings_cache[project_id] = self.redmine_client.get_plannings(project_id)
                 return plannings_cache[project_id]
 
+            default_feature_cache: Dict[int, Optional[RedmineFeature]] = {}
+
+            def _ensure_default_feature(project_id: int) -> Optional[RedmineFeature]:
+                """
+                Idempotently find-or-create the shared default ("General
+                Development") catch-all Feature for a project, so a to-do with
+                no genuinely related Feature still gets a real parent during
+                planning instead of showing unresolved. Cached per project for
+                the rest of this sync run — at most one lookup/creation call
+                per project, reused for every other unmatched to-do.
+                """
+                if project_id in default_feature_cache:
+                    return default_feature_cache[project_id]
+                try:
+                    feature = self.redmine_client.ensure_feature(
+                        project_id, self.settings.default_feature
+                    )
+                except Exception as e:
+                    logger.error(
+                        f"Could not ensure default Feature for project {project_id}: {e}"
+                    )
+                    feature = None
+                default_feature_cache[project_id] = feature
+                if feature and project_id in features_cache:
+                    existing_ids = {f.id for f in features_cache[project_id]}
+                    if feature.id not in existing_ids:
+                        features_cache[project_id] = features_cache[project_id] + [feature]
+                return feature
+
             def _scoped_features(project_id: int, commits_for_scope: List[Commit]):
                 """
                 Some Redmine setups group Features under a broader Planning
@@ -380,8 +409,15 @@ class SyncService:
                 if feature_name:
                     planning, features = _scoped_features(project.id, [commit])
                     parent, feature_name = self._resolve_feature_parent(
-                        features, feature_name, commits=[commit]
+                        features,
+                        feature_name,
+                        commits=[commit],
+                        fallback_features=_features_for_project(project.id),
                     )
+                    if not parent:
+                        parent = _ensure_default_feature(project.id)
+                        if parent:
+                            feature_name = parent.subject
                     classified.append(
                         ClassifiedCommit(
                             commit=commit,
@@ -405,12 +441,14 @@ class SyncService:
                     continue
 
                 planning, features = _scoped_features(project.id, commits)
+                all_project_features = _features_for_project(project.id)
                 classification_result = self.classifier_service.classify_commits(
                     repository=repo,
                     project_name=project.name,
                     commits=commits,
                     features=features,
                     feedback_logs=feedback_logs,
+                    fallback_features=all_project_features,
                 )
 
                 hash_to_feature: Dict[str, str] = {}
@@ -431,8 +469,15 @@ class SyncService:
                 for commit in commits:
                     feature_name = hash_to_feature.get(commit.hash, self.settings.default_feature)
                     parent, feature_name = self._resolve_feature_parent(
-                        features, feature_name, commits=[commit]
+                        features,
+                        feature_name,
+                        commits=[commit],
+                        fallback_features=all_project_features,
                     )
+                    if not parent:
+                        parent = _ensure_default_feature(project.id)
+                        if parent:
+                            feature_name = parent.subject
                     classified.append(
                         ClassifiedCommit(
                             commit=commit,
@@ -516,46 +561,57 @@ class SyncService:
         features: List[RedmineFeature],
         feature_name: str,
         commits: Optional[List[Commit]] = None,
+        fallback_features: Optional[List[RedmineFeature]] = None,
     ) -> Tuple[Optional[RedmineFeature], str]:
         """
         Bind a feature label to a real Redmine parent — but only when we're actually
         confident about it (exact/fuzzy name match, or a commit-content match that
         clears CONTENT_MATCH_MIN). Forcing a low-confidence guess onto *any* existing
         Feature is worse than leaving it unresolved: it silently misattributes real
-        work to the wrong parent. When nothing matches, return None instead — at
-        write time `ensure_feature()` will create/find the Feature by its actual
-        (AI-resolved) name, and a missing parent surfaces via the normal
-        missing-parent confirmation flow rather than a wrong-but-valid one.
+        work to the wrong parent. When nothing matches in `features` (typically
+        Planning-scoped), retry against `fallback_features` (typically the whole
+        project) before giving up — a wrong/weak Planning match shouldn't hide a
+        genuinely related Feature that lives elsewhere. When nothing matches even
+        then, return None instead — at write time `ensure_feature()` will
+        create/find the Feature by its actual (AI-resolved) name, and a missing
+        parent surfaces via the normal missing-parent confirmation flow rather than
+        a wrong-but-valid one.
         """
-        parent = _match_feature(features, feature_name)
-        if parent:
-            return parent, parent.subject
+        candidate_lists = [features]
+        if fallback_features and fallback_features is not features:
+            candidate_lists.append(fallback_features)
 
-        # Cached/AI label may be default or stale — try relatedness from commit content
-        if commits:
-            related = best_feature_for_commits(commits, features)
-            if related:
-                feature, score = related
-                logger.info(
-                    f"Remapped '{feature_name}' → related feature '{feature.subject}' "
-                    f"(#{feature.id}, score {score:.1f})"
-                )
-                return feature, feature.subject
-
-        default_name = self.settings.default_feature
-        if (feature_name or "").strip().lower() != (default_name or "").strip().lower():
-            parent = _match_feature(features, default_name)
+        for candidates in candidate_lists:
+            parent = _match_feature(candidates, feature_name)
             if parent:
-                logger.info(
-                    f"Feature '{feature_name}' not found; using default '{parent.subject}' "
-                    f"(#{parent.id})."
-                )
                 return parent, parent.subject
+
+            # Cached/AI label may be default or stale — try relatedness from commit content
+            if commits:
+                related = best_feature_for_commits(commits, candidates)
+                if related:
+                    feature, score = related
+                    logger.info(
+                        f"Remapped '{feature_name}' → related feature '{feature.subject}' "
+                        f"(#{feature.id}, score {score:.1f})"
+                    )
+                    return feature, feature.subject
+
+            default_name = self.settings.default_feature
+            if (feature_name or "").strip().lower() != (default_name or "").strip().lower():
+                parent = _match_feature(candidates, default_name)
+                if parent:
+                    logger.info(
+                        f"Feature '{feature_name}' not found; using default '{parent.subject}' "
+                        f"(#{parent.id})."
+                    )
+                    return parent, parent.subject
 
         logger.info(
             f"No confident Feature match for '{feature_name}' during planning; "
             "leaving parent unresolved so it can be created/matched by name at write time."
         )
+        default_name = self.settings.default_feature
         return None, (feature_name or default_name).strip() or default_name
 
     def _assert_parents_or_confirm(

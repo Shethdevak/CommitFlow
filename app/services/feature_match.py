@@ -104,17 +104,20 @@ def best_feature_for_commits(
     return None
 
 
-def resolve_related_feature(
+def _resolve_within(
     *,
-    predicted_name: str,
+    predicted: str,
+    is_fallback_label: bool,
     commits: List[Commit],
     features: List[RedmineFeature],
     default_feature: str,
     confidence: int,
     confidence_threshold: int,
-) -> str:
+) -> Optional[str]:
     """
-    Resolve to a real Redmine feature subject when possible.
+    Try to resolve to a real feature subject within a single candidate list.
+    Returns None (rather than a label) when nothing in `features` is usable,
+    so the caller can retry against a wider candidate list before giving up.
 
     Order:
     1. Fuzzy match AI name onto real features (skipped when the AI merely
@@ -122,9 +125,6 @@ def resolve_related_feature(
     2. If confidence is low or name miss — content match from commit message/files
     3. Default feature name only as last resort (may not exist in Redmine yet)
     """
-    predicted = (predicted_name or "").strip()
-    is_fallback_label = predicted.lower() == (default_feature or "").strip().lower()
-
     # 1) Prefer a real feature close to the AI label (even when confidence is modest) —
     #    but only when the AI actually named a specific feature. The classifier prompt
     #    tells the model to return `default_feature` verbatim ONLY when nothing is
@@ -161,7 +161,7 @@ def resolve_related_feature(
         )
         return feature.subject
 
-    # 4) Default only if it exists as a real feature; else keep predicted / default label
+    # 4) Default only if it exists as a real feature
     default_hit = match_feature_by_name(default_feature, features, min_score=90)
     if default_hit:
         logger.info(
@@ -169,6 +169,61 @@ def resolve_related_feature(
             f"'{default_hit[0].subject}'"
         )
         return default_hit[0].subject
+
+    return None
+
+
+def resolve_related_feature(
+    *,
+    predicted_name: str,
+    commits: List[Commit],
+    features: List[RedmineFeature],
+    default_feature: str,
+    confidence: int,
+    confidence_threshold: int,
+    fallback_features: Optional[List[RedmineFeature]] = None,
+) -> str:
+    """
+    Resolve to a real Redmine feature subject when possible.
+
+    Tries `features` first (typically Planning-scoped, to keep matches tight
+    and avoid a broad/generic Feature "magnet"-ing every commit). If nothing
+    there clears the bar, retries against `fallback_features` (typically the
+    whole project) before giving up — a Planning mismatch or an AI response
+    scoped to too narrow a candidate list shouldn't leave a to-do unmatched
+    when a genuinely related Feature exists elsewhere in the project.
+    """
+    predicted = (predicted_name or "").strip()
+    is_fallback_label = predicted.lower() == (default_feature or "").strip().lower()
+
+    resolved = _resolve_within(
+        predicted=predicted,
+        is_fallback_label=is_fallback_label,
+        commits=commits,
+        features=features,
+        default_feature=default_feature,
+        confidence=confidence,
+        confidence_threshold=confidence_threshold,
+    )
+    if resolved:
+        return resolved
+
+    if fallback_features and fallback_features is not features:
+        widened = _resolve_within(
+            predicted=predicted,
+            is_fallback_label=is_fallback_label,
+            commits=commits,
+            features=fallback_features,
+            default_feature=default_feature,
+            confidence=confidence,
+            confidence_threshold=confidence_threshold,
+        )
+        if widened:
+            logger.info(
+                f"No match for '{predicted}' within scoped features; "
+                f"widened search found '{widened}'"
+            )
+            return widened
 
     logger.warning(
         f"No related Redmine feature for '{predicted}' "

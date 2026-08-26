@@ -1,5 +1,5 @@
 import json
-from typing import List, Dict
+from typing import List, Dict, Optional
 from loguru import logger
 from app.ai.provider import AIProvider
 from app.models.domain import Commit, RedmineFeature, AIClassificationResult, FeatureMappingSelection
@@ -115,6 +115,7 @@ Respond with valid JSON only (no markdown fences):
         commits: List[Commit],
         features: List[RedmineFeature],
         feedback_logs: List[FeedbackLog],
+        fallback_features: Optional[List[RedmineFeature]] = None,
     ) -> AIClassificationResult:
         """Invokes the AI provider and resolves predictions onto related Redmine features."""
         if not commits:
@@ -154,6 +155,7 @@ Respond with valid JSON only (no markdown fences):
                     default_feature=self.default_feature,
                     confidence=int(selection.confidence or 0),
                     confidence_threshold=int(self.confidence_threshold),
+                    fallback_features=fallback_features,
                 )
 
                 resolved_selections.append(
@@ -179,6 +181,7 @@ Respond with valid JSON only (no markdown fences):
                 default_feature=self.default_feature,
                 confidence=0,
                 confidence_threshold=self.confidence_threshold,
+                fallback_features=fallback_features,
             )
             all_hashes = [c.hash for c in commits]
             return AIClassificationResult(
