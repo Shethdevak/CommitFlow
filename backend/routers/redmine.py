@@ -1,18 +1,18 @@
-"""Read-only Redmine day log for the signed-in user."""
+"""Read-only Redmine lookups for the signed-in user."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy.orm import Session
 import requests
 from backend.db.session import get_db
 from backend.db.models import User, UserSettings
 from backend.auth.deps import get_current_user
 from backend.config import get_api_settings
-from backend.schemas import RedmineDayOut, RedmineDayEntryOut
+from backend.schemas import RedmineDayOut, RedmineDayEntryOut, RedmineFeatureOut
 from backend.services.user_settings import build_settings_mapping, ensure_user_paths, migrate_encrypted_secrets
 from app.config.settings import Settings
-from app.redmine.client import RedmineClient
+from app.redmine.client import RedmineAPIError, RedmineClient
 
 router = APIRouter(prefix="/redmine", tags=["redmine"])
 
@@ -97,3 +97,48 @@ def day_log(
         redmine_url=base,
         entries=entries,
     )
+
+
+@router.get("/features/{issue_id}", response_model=RedmineFeatureOut)
+def feature_lookup(
+    issue_id: int = Path(..., ge=1),
+    project_id: int = Query(..., ge=1, description="Project of the to-do being re-parented"),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Look up a Feature by number so it can be chosen as a to-do's parent."""
+    settings = _settings_for_user(user, db)
+    client = RedmineClient(base_url=settings.redmine_url, api_key=settings.redmine_api_key)
+
+    # Not 401: that would read as the CommitFlow session expiring.
+    try:
+        issue = client.fetch_issue(issue_id)
+    except RedmineAPIError as e:
+        if e.status_code == 404:
+            raise HTTPException(status_code=404, detail=f"#{issue_id} does not exist in Redmine.") from e
+        if e.status_code == 403:
+            raise HTTPException(status_code=403, detail=f"You do not have access to #{issue_id}.") from e
+        if e.status_code == 401:
+            raise HTTPException(
+                status_code=400,
+                detail="Redmine rejected your API key. Check it in Integrations.",
+            ) from e
+        raise HTTPException(status_code=502, detail=f"Redmine error: {e}") from e
+    except Exception as e:
+        raise HTTPException(status_code=502, detail="Could not reach Redmine. Try again.") from e
+
+    if not issue:
+        raise HTTPException(status_code=404, detail=f"#{issue_id} does not exist in Redmine.")
+    if not client.is_feature_issue(issue):
+        tracker = (issue.get("tracker") or {}).get("name") or "unknown type"
+        raise HTTPException(
+            status_code=422,
+            detail=f"#{issue_id} is a {tracker}, not a Feature. To-dos can only go under a Feature.",
+        )
+    project = issue.get("project") or {}
+    if project.get("id") != project_id:
+        raise HTTPException(
+            status_code=422,
+            detail=f"#{issue_id} belongs to project '{project.get('name')}', not this to-do's project.",
+        )
+    return RedmineFeatureOut(id=issue["id"], subject=issue.get("subject") or "")

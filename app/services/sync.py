@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, time as datetime_time
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -47,6 +48,19 @@ class MissingParentError(Exception):
             ),
             "subjects": [t.subject for t in self.todos[:8]],
         }
+
+
+class ParentRejectedError(Exception):
+    """The parent shown in the plan cannot be used. Never substitute a different one."""
+
+
+def _relabel_description(description: str, feature_name: str) -> str:
+    """Keep the generated 'Feature:' header line in step with the actual parent."""
+    return re.sub(
+        r"(?m)^(Repository: .*\n)Feature: .*$",
+        lambda m: f"{m.group(1)}Feature: {feature_name}",
+        description or "",
+    )
 
 
 def _match_feature(features: List[RedmineFeature], name: str) -> Optional[RedmineFeature]:
@@ -698,17 +712,20 @@ class SyncService:
         """
         feature_name = (todo.feature_name or self.settings.default_feature).strip()
 
-        # Never trust a cached parent without verifying it is Feature (not Support/Meeting).
+        # A parent shown in the plan is the user's choice: verify it, never swap it.
         if todo.parent_issue_id:
             verified = self.redmine_client.assert_feature_parent(int(todo.parent_issue_id))
-            if verified:
-                todo.feature_name = verified.subject or todo.feature_name
-                return int(verified.id)
-            logger.warning(
-                f"Cached parent #{todo.parent_issue_id} is not a Feature; "
-                "re-resolving to a real Feature parent."
-            )
-            todo.parent_issue_id = None
+            if not verified:
+                raise ParentRejectedError(
+                    f"parent #{todo.parent_issue_id} could not be verified as a Feature"
+                )
+            if verified.project_id != todo.project_id:
+                raise ParentRejectedError(
+                    f"parent #{verified.id} belongs to a different Redmine project"
+                )
+            todo.feature_name = verified.subject or todo.feature_name
+            todo.description = _relabel_description(todo.description, todo.feature_name)
+            return int(verified.id)
 
         try:
             feature = self.redmine_client.ensure_feature(
@@ -764,9 +781,15 @@ class SyncService:
         from app.redmine.client import RedmineAPIError
 
         subject = todo.subject[:255]
-        parent_issue_id = self._ensure_todo_parent(
-            todo, allow_missing_parent=allow_missing_parent
-        )
+        try:
+            parent_issue_id = self._ensure_todo_parent(
+                todo, allow_missing_parent=allow_missing_parent
+            )
+        except ParentRejectedError as e:
+            error_msg = f"Skipped To-Do '{subject}': {e}. Nothing was written for it."
+            logger.error(error_msg)
+            sync_result.errors.append(error_msg)
+            return False
         todo.parent_issue_id = parent_issue_id
 
         if not parent_issue_id:

@@ -455,11 +455,15 @@ class RedmineClient:
         )
         return features
 
+    def fetch_issue(self, issue_id: int) -> Optional[Dict[str, Any]]:
+        """Like get_issue, but raises so callers can tell 'not found' from 'Redmine is down'."""
+        response = self._request("GET", f"issues/{int(issue_id)}.json")
+        return response.json().get("issue")
+
     def get_issue(self, issue_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch a single Redmine issue by id."""
+        """Fetch a single Redmine issue by id; None on any failure."""
         try:
-            response = self._request("GET", f"issues/{int(issue_id)}.json")
-            return response.json().get("issue")
+            return self.fetch_issue(issue_id)
         except Exception as e:
             logger.error(f"Failed to fetch issue #{issue_id}: {e}")
             return None

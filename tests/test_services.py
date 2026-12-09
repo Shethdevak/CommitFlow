@@ -914,3 +914,55 @@ def test_sync_service_default_feature_failure_leaves_parent_unresolved(
     assert all(t.parent_issue_id is None for t in result.planned_todos), (
         "a genuine ensure_feature failure must surface as an unresolved parent, not a crash"
     )
+
+
+def _parent_service(verified):
+    from unittest.mock import MagicMock
+    from app.services.sync import SyncService
+
+    service = SyncService.__new__(SyncService)
+    service.settings = MagicMock(default_feature="General Development")
+    service.redmine_client = MagicMock(unsafe=True)
+    service.redmine_client.assert_feature_parent.return_value = verified
+    return service
+
+
+def _parented_todo():
+    from app.models.domain import WorkTodo
+
+    return WorkTodo(
+        subject="fix: x",
+        description="Date: d\nRepository: a/b\nFeature: Old name\nCommit: abc\n",
+        hours=1,
+        project_id=7,
+        project_name="P",
+        feature_name="Old name",
+        parent_issue_id=46294,
+    )
+
+
+@pytest.mark.parametrize("project_id", [None, 99])
+def test_unusable_chosen_parent_is_never_substituted(project_id):
+    from app.models.domain import RedmineFeature, SyncResult
+
+    verified = (
+        RedmineFeature(id=46294, subject="Other", project_id=project_id) if project_id else None
+    )
+    service = _parent_service(verified)
+    result = SyncResult(date="2026-12-08", processed_commits_count=0)
+
+    assert service._upsert_todo_and_time(_parented_todo(), "2026-12-08", result) is False
+    assert "46294" in result.errors[0]
+    service.redmine_client.ensure_feature.assert_not_called()
+    service.redmine_client.create_issue.assert_not_called()
+
+
+def test_chosen_parent_renames_feature_in_description():
+    from app.models.domain import RedmineFeature
+
+    service = _parent_service(RedmineFeature(id=46294, subject="New name", project_id=7))
+    todo = _parented_todo()
+
+    assert service._ensure_todo_parent(todo) == 46294
+    assert todo.feature_name == "New name"
+    assert "Feature: New name\nCommit: abc" in todo.description

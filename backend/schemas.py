@@ -280,6 +280,11 @@ class SyncResultOut(BaseModel):
     planned_todos: list[PlannedTodoOut]
 
 
+class RedmineFeatureOut(BaseModel):
+    id: int
+    subject: str
+
+
 class RedmineDayEntryOut(BaseModel):
     id: Optional[int] = None
     hours: float

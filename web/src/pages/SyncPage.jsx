@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
+import ParentFeatureField, { hasPendingParent } from "../components/ParentFeatureField";
 import { loadSyncDeskState, saveSyncDeskState } from "../syncDeskState";
 
 function sumHours(todos) {
@@ -16,7 +17,7 @@ function stampTodos(todos) {
 }
 
 function stripClientFields(todos) {
-  return todos.map(({ _uid, ...rest }) => rest);
+  return todos.map(({ _uid, _parentDraft, ...rest }) => rest);
 }
 
 function normalizeResult(data) {
@@ -51,6 +52,7 @@ export default function SyncPage() {
   );
   /** Integrations default — never written back from this page. */
   const [integrationsHourGoal, setIntegrationsHourGoal] = useState(8);
+  const [redmineUrl, setRedmineUrl] = useState("");
   /** Temporary day goal for Preview / Sync (session only). */
   const [hourGoal, setHourGoal] = useState(() =>
     initial?.hourGoal != null ? initial.hourGoal : 8
@@ -76,6 +78,7 @@ export default function SyncPage() {
         const saved = Number(s.daily_hour_goal);
         const def = Number.isFinite(saved) && saved > 0 ? saved : 8;
         setIntegrationsHourGoal(def);
+        setRedmineUrl((s.redmine_url || "").replace(/\/+$/, ""));
         // Only adopt Integrations default when session has no temporary override yet.
         if (!hourGoalReady) {
           setHourGoal(def);
@@ -113,7 +116,8 @@ export default function SyncPage() {
 
   const todos = result?.planned_todos || [];
   const editable = Boolean(result?.dry_run && todos.length > 0);
-  const canCommitAll = editable && !busy && !committing;
+  const pendingParents = todos.filter(hasPendingParent).length;
+  const canCommitAll = editable && !busy && !committing && pendingParents === 0;
   const maxHours = todos.length ? Math.max(...todos.map((t) => Number(t.hours) || 0), 0.25) : 1;
   const planMissingParents = todosMissingParent(todos);
 
@@ -128,6 +132,20 @@ export default function SyncPage() {
         hours_logged: sumHours(planned),
       };
     });
+  }
+
+  // Functional update: a parent lookup resolves later and must not overwrite newer edits.
+  function patchTodo(uid, patch) {
+    setResult((prev) =>
+      prev
+        ? {
+            ...prev,
+            planned_todos: prev.planned_todos.map((t) =>
+              t._uid === uid ? { ...t, ...patch } : t
+            ),
+          }
+        : prev
+    );
   }
 
   function setHours(uid, raw) {
@@ -343,12 +361,12 @@ export default function SyncPage() {
           <button type="button" className="btn-primary" onClick={() => run()} disabled={busy || committing}>
             {busy ? "Scanning…" : dryRun ? "Preview plan" : "Sync to Redmine"}
           </button>
-          {canCommitAll && (
+          {editable && (
             <button
               type="button"
               className="btn-accent"
               onClick={() => requestWrite(todos)}
-              disabled={committing}
+              disabled={!canCommitAll}
             >
               Write all to Redmine
             </button>
@@ -385,6 +403,13 @@ export default function SyncPage() {
             <p className="banner-warn" role="status">
               {planMissingParents.length} to-do(s) have no matched parent feature in Redmine. Writing
               will ask you to confirm before anything is created.
+            </p>
+          )}
+
+          {editable && pendingParents > 0 && (
+            <p className="banner-warn" role="status">
+              {pendingParents} to-do(s) have a parent number that is not applied yet. Fetch or reset
+              it before writing.
             </p>
           )}
 
@@ -469,7 +494,12 @@ export default function SyncPage() {
                     </div>
                     <div className="plan-meta">
                       <span>{t.project_name}</span>
-                      <span>{t.feature_name}</span>
+                      {!editable && (
+                        <span>
+                          {t.parent_issue_id ? `#${t.parent_issue_id} ` : ""}
+                          {t.feature_name}
+                        </span>
+                      )}
                       <span className={t.is_synthetic ? "chip soft" : "chip"}>
                         {t.is_synthetic ? "support" : "commit"}
                       </span>
@@ -479,6 +509,14 @@ export default function SyncPage() {
                         </span>
                       )}
                     </div>
+                    {editable && (
+                      <ParentFeatureField
+                        todo={t}
+                        redmineUrl={redmineUrl}
+                        disabled={busy || committing}
+                        onChange={(patch) => patchTodo(t._uid, patch)}
+                      />
+                    )}
                     <div className="plan-bar" aria-hidden="true">
                       <span style={{ width: `${Math.max(8, (t.hours / maxHours) * 100)}%` }} />
                     </div>
@@ -487,7 +525,7 @@ export default function SyncPage() {
                         <button
                           type="button"
                           className="btn-row-commit"
-                          disabled={committing || !(Number(t.hours) > 0)}
+                          disabled={committing || !(Number(t.hours) > 0) || hasPendingParent(t)}
                           onClick={() => requestWrite([t], { todo: t })}
                           title="Write this to-do and hours to Redmine"
                           aria-label={`Write “${t.subject}” to Redmine`}

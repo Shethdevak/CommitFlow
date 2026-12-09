@@ -876,6 +876,49 @@ button:disabled { opacity: 0.55; cursor: wait; }
   font-size: 0.82rem;
   align-items: center;
 }
+.parent-field { margin-top: 0.6rem; }
+.parent-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.parent-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-solid);
+}
+.parent-input:focus-within { border-color: var(--accent); }
+.parent-input:has([aria-invalid="true"]) { border-color: var(--danger); }
+.parent-input input {
+  width: 6.5rem;
+  padding: 0.4rem 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--ink);
+}
+.btn-parent {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--teal);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--teal);
+  font: 600 0.8rem var(--font-ui);
+  cursor: pointer;
+}
+.btn-parent.ghost { border-color: var(--line); color: var(--muted); }
+.btn-parent:disabled { opacity: 0.45; cursor: default; }
+.parent-status { margin: 0.35rem 0 0; font-size: 0.85rem; color: var(--ink-soft); }
+.parent-status.is-error { color: var(--danger); }
+.parent-status a { color: var(--teal); }
 .plan-row-actions {
   display: flex;
   flex-wrap: wrap;
